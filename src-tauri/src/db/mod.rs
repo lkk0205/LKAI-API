@@ -97,8 +97,26 @@ impl Database {
             Err(error) => log::error!("迁移校验值修复失败，继续尝试迁移: {error}"),
         }
 
+        // 0.4.3 升级兼容：051/052 追加注释后 checksum 漂移，先对齐再迁移（否则 VersionMismatch 闪退）。
+        match align_wiki_migration_checksums(&pool).await {
+            Ok(0) => {}
+            Ok(repaired) => log::warn!("已对齐 {repaired} 条 051/052 迁移校验值"),
+            Err(error) => log::error!("对齐 051/052 迁移校验值失败，继续尝试迁移: {error}"),
+        }
+
+        // 旧编号 047/048/049 → 050/051/052：导入的老库重编号，避免 47/48 的 VersionMismatch。
+        if let Err(error) = backfill_reranked_migrations(&pool).await {
+            log::error!("旧迁移记录重编号失败，继续尝试迁移: {error}");
+        }
+
         match sqlx::migrate!("./migrations").run(&pool).await {
-            Ok(()) => Ok(pool),
+            Ok(()) => {
+                // 幂等补齐 Wiki/RAG 列：迁移编号重排后升级库可能列已存在或缺失，均以 PRAGMA 为准。
+                if let Err(error) = ensure_wiki_schema_columns(&pool).await {
+                    log::error!("补齐 Wiki/RAG 列失败（不阻断启动）: {error}");
+                }
+                Ok(pool)
+            }
             Err(error) => {
                 pool.close().await;
                 let moved = quarantine_database(db_path);
@@ -116,6 +134,9 @@ impl Database {
                     .map_err(|second_error| {
                         format!("重建数据库迁移失败: {second_error}（首次失败: {error}）")
                     })?;
+                if let Err(error) = ensure_wiki_schema_columns(&fresh).await {
+                    log::error!("新库补齐 Wiki/RAG 列失败: {error}");
+                }
                 log::warn!("已使用新库启动；旧数据保留在隔离文件中，可手工恢复");
                 Ok(fresh)
             }
@@ -347,6 +368,153 @@ async fn fix_migration_line_ending_checksums(pool: &SqlitePool) -> Result<u64, s
     tx.commit().await?;
 
     Ok(repaired)
+}
+
+/// 0.4.3 升级兼容：051/052 迁移文件在 0.4.2 之后于文件头追加了兼容说明注释
+/// （内容差异仅为注释，schema 效果相同），升级库记录的旧 checksum 与新文件不一致，
+/// sqlx 会报 `VersionMismatch(51)` 直接 panic 闪退。这里把这两条已应用记录的 checksum
+/// 对齐当前文件；只处理 051/052，不改写 005/007 等历史迁移，避免掩盖真实的内容改动。
+async fn align_wiki_migration_checksums(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
+    let exists: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+    )
+    .fetch_one(pool)
+    .await?;
+    if exists == 0 {
+        return Ok(0);
+    }
+
+    let migrator = sqlx::migrate!("./migrations");
+    let mut tx = pool.begin().await?;
+    let mut repaired = 0u64;
+    for version in [51i64, 52i64] {
+        let Some(migration) = migrator.iter().find(|m| m.version == version) else {
+            continue;
+        };
+        repaired += sqlx::query(
+            "UPDATE _sqlx_migrations SET checksum = ? WHERE version = ? AND checksum != ? AND success = 1",
+        )
+        .bind(migration.checksum.as_ref())
+        .bind(version)
+        .bind(migration.checksum.as_ref())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    }
+    tx.commit().await?;
+
+    if repaired > 0 {
+        log::warn!("已对齐 {repaired} 条 Wiki 迁移（051/052）的 checksum 以兼容 0.4.2 升级库");
+    }
+    Ok(repaired)
+}
+
+/// 幂等补齐 Wiki/RAG 配置列。防御性兜底：正常情况下列由迁移（051/052）建立，
+/// 这里按 PRAGMA 存在性补齐，类型与代码读取一致（TEXT / REAL）。
+pub async fn ensure_wiki_schema_columns(pool: &sqlx::SqlitePool) -> Result<(), String> {
+    use sqlx::Row;
+    let col_defs: &[(&str, &str, &str)] = &[
+        ("wiki_projects", "pdf_ocr_channel_id", "TEXT"),
+        ("wiki_projects", "pdf_ocr_model", "TEXT"),
+        ("wiki_projects", "reasoning_effort", "TEXT"),
+        ("wiki_projects", "temperature", "REAL"),
+        ("kb_knowledge_bases", "reasoning_effort", "TEXT"),
+        ("kb_knowledge_bases", "temperature", "REAL"),
+    ];
+    for (table, column, col_type) in col_defs {
+        let rows = sqlx::query(&format!("PRAGMA table_info({table})"))
+            .fetch_all(pool)
+            .await
+            .map_err(|e| format!("读取 {table} 列定义失败: {e}"))?;
+        let exists = rows.iter().any(|r| {
+            r.try_get::<String, _>("name")
+                .map(|n| n == *column)
+                .unwrap_or(false)
+        });
+        if !exists {
+            sqlx::query(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {col_type}"
+            ))
+            .execute(pool)
+            .await
+            .map_err(|e| format!("补齐 {table}.{column} 失败: {e}"))?;
+            log::info!("已补齐列 {table}.{column} ({col_type})");
+        }
+    }
+    Ok(())
+}
+
+/// 旧编号重排兼容：早期 Wiki 迁移的 047/048/049 在合并上游主线后重排为 050/051/052。
+/// 迁移集里 47/48 已是 request_log 的两条迁移，直接跑会因 checksum 不同报
+/// VersionMismatch。这里按 **description 精确匹配** 把旧记录重编号为新版本，
+/// 使 050/051/052 被视为已应用、47/48 正常补跑。全新库无迁移记录，直接跳过。
+async fn backfill_reranked_migrations(pool: &sqlx::SqlitePool) -> Result<(), String> {
+    let migrator = sqlx::migrate!("./migrations");
+    let table_exists: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='_sqlx_migrations'",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| format!("检查迁移记录表失败: {e}"))?;
+    if table_exists == 0 {
+        return Ok(());
+    }
+
+    let reranked: &[(i64, i64, &str)] = &[
+        (47, 50, "api key wiki access"),
+        (48, 51, "wiki pdf ocr"),
+        (49, 52, "wiki kb reasoning temperature"),
+    ];
+
+    for (old_version, new_version, old_desc) in reranked {
+        let old: Option<(String, Vec<u8>)> = sqlx::query_as(
+            "SELECT description, checksum FROM _sqlx_migrations WHERE version = ? AND success = 1",
+        )
+        .bind(old_version)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("读取旧迁移记录失败（{old_version}）: {e}"))?;
+        let Some((description, _checksum)) = old else {
+            continue;
+        };
+        if description != *old_desc {
+            continue;
+        }
+
+        let new_exists: Option<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE version = ?")
+                .bind(new_version)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| format!("读取新迁移记录失败（{new_version}）: {e}"))?;
+        if new_exists.is_some() {
+            sqlx::query("DELETE FROM _sqlx_migrations WHERE version = ?")
+                .bind(old_version)
+                .execute(pool)
+                .await
+                .map_err(|e| format!("清理旧迁移记录失败（{old_version}）: {e}"))?;
+            log::info!("已删除旧迁移记录 {old_version}（新编号 {new_version} 已存在）");
+            continue;
+        }
+
+        let Some(migration) = migrator.iter().find(|m| m.version == *new_version) else {
+            continue;
+        };
+        sqlx::query(
+            "UPDATE _sqlx_migrations SET version = ?, description = ?, checksum = ? WHERE version = ?",
+        )
+        .bind(new_version)
+        .bind(migration.description.to_string())
+        .bind(migration.checksum.as_ref())
+        .bind(old_version)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("重编号迁移记录失败（{old_version}→{new_version}）: {e}"))?;
+        log::info!(
+            "已把旧迁移记录 {old_version} 重编号为新版本 {new_version}（防 VersionMismatch 闪退）"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -582,5 +750,60 @@ mod tests {
 
         pool.close().await;
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// 0.4.3 升级回归：模拟「0.4.2 库记录了未追加注释版 051/052 checksum」，
+/// 再次启动必须先把 checksum 对齐再迁移，不能 VersionMismatch 闪退。
+#[cfg(test)]
+mod upgrade_checksum_tests {
+    use sha2::Digest as _;
+    use super::*;
+
+    #[tokio::test]
+    async fn stale_wiki_migration_checksums_are_aligned_before_migrate() {
+        let dir = std::env::temp_dir().join(format!("lkapi-db-upgrade-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join(DB_FILE_NAME);
+
+        let pool = Database::connect_and_migrate(&db_path)
+            .await
+            .expect("首次建库应成功");
+
+        let migrator = sqlx::migrate!("./migrations");
+        for version in [51i64, 52i64] {
+            let migration = migrator
+                .iter()
+                .find(|m| m.version == version)
+                .expect("迁移集应包含 051/052");
+            let stale = sha2::Sha384::digest(format!("stale-{version}").as_bytes()).to_vec();
+            sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = ?")
+                .bind(&stale)
+                .bind(version)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_ne!(stale, migration.checksum.to_vec(), "构造的旧校验值必须不同");
+        }
+        pool.close().await;
+
+        // 第二启动：修复前这里会 VersionMismatch(51) 失败
+        let db = Database::new_with_path(&dir).await;
+        let rows: Vec<(i64, Vec<u8>)> =
+            sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations WHERE version IN (51, 52)")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), 2, "051/052 记录应保留");
+        for (version, checksum) in rows {
+            let migration = migrator.iter().find(|m| m.version == version).unwrap();
+            assert_eq!(
+                checksum,
+                migration.checksum.to_vec(),
+                "版本 {version} 的 checksum 应已对齐当前文件"
+            );
+        }
+        db.pool.close().await;
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -22,8 +22,7 @@ pub mod settings_store;
 pub mod utils;
 pub mod web_server;
 
-/// 应用标识符（必须与 tauri.conf.json 的 identifier 一致），用于 headless 数据目录解析。
-/// 桌面端与 headless 共用同一数据目录，避免出现两份互不相干的数据库。
+/// 应用标识符（与 tauri.conf.json 一致），用于 headless 数据目录解析。
 pub const APP_IDENTIFIER: &str = "lkapi.liangkun.cn";
 
 use std::sync::Arc;
@@ -74,6 +73,8 @@ pub struct AppState {
     pub settings: settings_store::SettingsStore,
     /// 应用数据目录（KB 文件等落盘位置）。
     pub data_dir: std::path::PathBuf,
+    /// 软件对接：桌面 AppHandle（headless 为 None），用于高危操作弹窗确认。
+    pub app_handle: crate::services::software::approval::SharedAppHandle,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -238,6 +239,7 @@ pub fn run() {
                         app_handle.clone(),
                     ))),
                     data_dir,
+                    app_handle: Arc::new(RwLock::new(Some(app_handle.clone()))),
                 });
                 app_handle.manage(state.clone());
 
@@ -358,6 +360,9 @@ pub fn run() {
             commands::log::delete_log,
             commands::log::delete_logs_before,
             commands::log::delete_all_logs,
+            commands::log::delete_logs,
+            commands::log::clear_usage_stats,
+            commands::log::cleanup_channel,
             commands::log::get_log_stats,
             commands::log::get_log_prompt_parts,
             commands::log::get_log_attempts,
@@ -379,6 +384,7 @@ pub fn run() {
             commands::settings::apply_theme,
             commands::settings::set_auto_start,
             commands::server::get_server_status,
+            commands::server::mcp_online_call,
             commands::server::restart_server,
             commands::security::get_builtin_security_rules,
             commands::security::update_builtin_security_rule,
@@ -449,6 +455,20 @@ pub fn run() {
             commands::app_config::reset_codex_auth,
             commands::app_config::get_app_config_content,
             commands::app_config::open_config_folder,
+            // Software（软件对接）
+            commands::software::get_software_instances,
+            commands::software::get_software_connector_catalog,
+            commands::software::create_software_instance,
+            commands::software::update_software_instance,
+            commands::software::toggle_software_instance,
+            commands::software::delete_software_instance,
+            commands::software::get_software_instance_tools,
+            commands::software::get_software_tool_logs,
+            commands::software::scan_installed_software,
+            commands::software::import_openapi,
+            commands::software::get_clihub_catalog,
+            commands::software::install_clihub_cli,
+            commands::software::create_clihub_instance,
         ])
         .build(tauri::generate_context!())
         .expect("error while building LKAPI")
