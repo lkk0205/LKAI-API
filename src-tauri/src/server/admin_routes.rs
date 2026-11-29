@@ -589,6 +589,28 @@ async fn dispatch(shared: &SharedState, cmd: &str, args: Value) -> Result<Value,
             to_json(commands::log::delete_logs_before(arg(&args, "beforeDate")?, state).await)
         }
         "delete_all_logs" => to_json(commands::log::delete_all_logs(state).await),
+        // 多条件组合清理(Task 4):时间 + 状态/成功与否 + 渠道/Key/模型,AND 组合;
+        // clear_stats=false 默认只删日志不动统计;dry_run=true 只返回匹配数。
+        "delete_logs" => {
+            let input: commands::log::DeleteLogsInput =
+                serde_json::from_value(arg(&args, "input")?)
+                    .map_err(|e| format!("参数 input 无效: {e}"))?;
+            to_json(commands::log::delete_logs(input, state).await)
+        }
+        // 独立清除历史统计数据(不删日志)。
+        "clear_usage_stats" => {
+            let input: commands::log::DeleteLogsInput =
+                serde_json::from_value(arg(&args, "input")?)
+                    .map_err(|e| format!("参数 input 无效: {e}"))?;
+            to_json(commands::log::clear_usage_stats(input, state).await)
+        }
+        // 渠道清理(按渠道维度:清日志/清统计/重置失败计数,dry_run 可预览)。
+        "cleanup_channel" => {
+            let input: commands::log::CleanupChannelInput =
+                serde_json::from_value(arg(&args, "input")?)
+                    .map_err(|e| format!("参数 input 无效: {e}"))?;
+            to_json(commands::log::cleanup_channel(input, state).await)
+        }
         // 历史 499 日志一次性修复：默认 dry-run，input.apply=true 才写库。
         // input 缺省为 {}，让不带参数直接调用也能拿到报告。
         "repair_stream_cancel_logs" => {
@@ -743,6 +765,14 @@ async fn dispatch(shared: &SharedState, cmd: &str, args: Value) -> Result<Value,
         "get_feature_flags" => to_json(commands::settings::get_feature_flags(state)),
         "detect_local_proxies" => to_json(commands::network::detect_local_proxies().await),
         "get_server_status" => to_json(commands::server::get_server_status(state).await),
+        "mcp_online_call" => to_json(
+            commands::server::mcp_online_call_impl(
+                state.inner(),
+                arg(&args, "auth")?,
+                arg(&args, "body")?,
+            )
+            .await,
+        ),
         #[cfg(feature = "desktop-ui")]
         "restart_server" => match shared.desktop_app {
             Some(app) => to_json(commands::server::restart_server(app.clone(), state).await),
@@ -1034,6 +1064,58 @@ async fn dispatch(shared: &SharedState, cmd: &str, args: Value) -> Result<Value,
         "open_config_folder" => {
             to_json(commands::app_config::open_config_folder(arg(&args, "appName")?).await)
         }
+
+        // ── 软件对接（Link）：与桌面 invoke 语义一致，Web 面板/headless 必须可达 ──
+        "get_software_instances" => {
+            to_json(commands::software::get_software_instances(state).await)
+        }
+        "get_software_connector_catalog" => {
+            to_json(commands::software::get_software_connector_catalog().await)
+        }
+        "create_software_instance" => {
+            to_json(commands::software::create_software_instance(state, arg(&args, "input")?).await)
+        }
+        "update_software_instance" => {
+            to_json(commands::software::update_software_instance(state, arg(&args, "input")?).await)
+        }
+        "toggle_software_instance" => to_json(
+            commands::software::toggle_software_instance(
+                state,
+                arg(&args, "id")?,
+                arg(&args, "enabled")?,
+            )
+            .await,
+        ),
+        "delete_software_instance" => {
+            to_json(commands::software::delete_software_instance(state, arg(&args, "id")?).await)
+        }
+        "get_software_instance_tools" => {
+            to_json(commands::software::get_software_instance_tools(state, arg(&args, "id")?).await)
+        }
+        "get_software_tool_logs" => to_json(
+            commands::software::get_software_tool_logs(
+                state,
+                arg(&args, "instanceId")?,
+                arg(&args, "limit")?,
+            )
+            .await,
+        ),
+        "scan_installed_software" => to_json(commands::software::scan_installed_software().await),
+        "import_openapi" => to_json(
+            commands::software::import_openapi(arg(&args, "spec")?, arg(&args, "base_url")?).await,
+        ),
+        "get_clihub_catalog" => to_json(commands::software::get_clihub_catalog().await),
+        "install_clihub_cli" => {
+            to_json(commands::software::install_clihub_cli(arg(&args, "name")?).await)
+        }
+        "create_clihub_instance" => to_json(
+            commands::software::create_clihub_instance(
+                state,
+                arg(&args, "name")?,
+                arg(&args, "mcpEnabled")?,
+            )
+            .await,
+        ),
 
         _ => Err(format!("未知命令: {cmd}")),
     }
